@@ -72,8 +72,8 @@ This section says which tool turns the source into an installable package (a whe
 
 | Key | Value | Why |
 | --- | --- | --- |
-| `requires-python` | `>=3.13` | The oldest Python you support. Ruff also reads it to choose which modern syntax to suggest |
-| `classifiers` | Python 3.13, 3.14, `Typing :: Typed` | Metadata shown on PyPI; must match the CI matrix |
+| `requires-python` | `>=3.14` | The oldest Python you support. Ruff also reads it to choose which modern syntax to suggest |
+| `classifiers` | Python 3.14, `Typing :: Typed` | Metadata shown on PyPI; must match the CI matrix |
 | `dependencies` | `httpx>=0.28` | What the code needs **at runtime** |
 
 Runtime dependencies use **lower bounds (`>=`)**, not exact pins. A library with exact pins conflicts with every other project that installs it. Exact versions belong in the lockfile.
@@ -261,8 +261,8 @@ env:
 
 | Step | What it does |
 | --- | --- |
-| `matrix.python-version: ["3.13", "3.14"]` | Runs the job once per supported Python: the minimum from `requires-python` and the newest |
-| `fail-fast: false` | If 3.13 fails, 3.14 still finishes, so you see both results |
+| `matrix.python-version: ["3.14"]` | Runs the job once per supported Python: the minimum from `requires-python` and every newer stable release (add 3.15 once it is final) |
+| `fail-fast: false` | If one Python version fails, the others still finish, so you see every result |
 | `actions/checkout@<sha> # v7.0.1` | Downloads the code; `persist-credentials: false` doesn't leave the token on disk |
 | `astral-sh/setup-uv@<sha> # v10.4.2` | Installs uv and the requested Python, and caches downloaded packages |
 | `uv sync --locked` | Installs from `uv.lock`; fails if the lockfile is stale |
