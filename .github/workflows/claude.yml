@@ -1,0 +1,114 @@
+# Claude Code assistant for issues and pull requests.
+#
+# How it works:
+#   1. Someone writes "@claude" in an issue, a PR comment or a PR review.
+#   2. GitHub fires one of the events listed under `on:` and this workflow starts.
+#   3. The job prepares the same environment as CI (uv + Python + locked deps),
+#      so Claude can run the project's tests and linters.
+#   4. anthropics/claude-code-action reads the comment, works on the code and
+#      replies in the same thread (and may push a branch/commits if asked).
+name: Claude
+
+on:
+  # Comment on an issue or on a PR conversation tab.
+  issue_comment: # zizmor: ignore[dangerous-triggers] the action requires the commenter to have write access
+    types: [created]
+  # Inline comment on a line of a PR diff.
+  pull_request_review_comment:
+    types: [created]
+  # A full PR review (approve / request changes / comment).
+  pull_request_review:
+    types: [submitted]
+  # A new issue whose title or body mentions @claude.
+  issues:
+    types: [opened]
+
+# Deny everything by default; the job below grants only what it needs.
+permissions: {}
+
+# One run at a time per issue/PR. A second "@claude" waits for the first one
+# instead of racing it on the same branch. Runs are not cancelled midway,
+# so a half-made commit is never left behind.
+concurrency:
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  UV_FROZEN: "1"          # use uv.lock as-is; never re-resolve (same as ci.yml)
+  FORCE_COLOR: "1"
+
+jobs:
+  claude:
+    # Run only when "@claude" actually appears in the text that triggered the
+    # event. Without this, every comment in the repo would start a runner.
+    if: >-
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # create branches and commits
+      pull-requests: write # comment on pull requests
+      issues: write # comment on issues
+      actions: read # read CI results (e.g. to explain a failing check)
+      id-token: write # OIDC token used to authenticate as the Claude GitHub App
+    steps:
+      # Get the repository code. Pinned to the same commit SHA as ci.yml.
+      # Credentials are kept because the action pushes commits with them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked] the action uses and cleans up this credential
+        with:
+          fetch-depth: 0 # full history, so Claude can diff and create branches
+
+      # Install uv and the Python version from .python-version.
+      # setup-uv installs Python itself, so actions/setup-python is not needed.
+      # The cache keeps downloaded wheels between runs, keyed on uv.lock.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      # Create .venv with the project plus the `dev` dependency group
+      # (ruff, mypy, pytest...). `dev` is a PEP 735 dependency group, not an
+      # extra, so `pip install -e ".[dev]"` would NOT install it; uv does it
+      # by default. --locked fails if uv.lock is out of date with pyproject.toml.
+      - run: uv sync --locked
+
+      # Hand the conversation over to Claude Code.
+      - uses: anthropics/claude-code-action@v1
+        with:
+          # Use ONE of these two secrets (API key or Claude subscription token).
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Lets Claude read workflow runs/logs through the GitHub API.
+          additional_permissions: |
+            actions: read
+          # Flags passed to the Claude Code CLI:
+          #   --model             sonnet: good quality/cost balance for small tasks
+          #   --max-turns         upper bound on agent steps. A typical task here
+          #                       (read 2 files, edit code + tests, run 4 checks,
+          #                       commit) takes ~12; 15 leaves a small margin.
+          #   --max-budget-usd    hard-ish spending cap per run (it can overshoot
+          #                       a little, so keep a margin)
+          #   --permission-mode   acceptEdits: edit files without asking
+          #   --allowedTools      shell commands Claude may run. Everything goes
+          #                       through `uv run` so the tools come from .venv,
+          #                       exactly as in ci.yml.
+          #   --append-system-prompt  rules for HOW to behave in CI. Project
+          #                       rules (layout, commands, conventions) live in
+          #                       CLAUDE.md, which the action loads automatically.
+          # The prompt is written in English, but it asks Claude to reply in
+          # Spanish, the language used by the people in this repository.
+          claude_args: |
+            --model sonnet
+            --max-turns 20
+            --max-budget-usd 1.00
+            --permission-mode acceptEdits
+            --allowedTools "Bash(uv run pytest*),Bash(uv run ruff *),Bash(uv run mypy*)"
+            --append-system-prompt "You are the CI assistant for this repository. Always reply in Spanish.
+            Scope: do only what the comment asks, with the smallest change that solves it. Do not refactor code unrelated to the task.
+            If the request is ambiguous, or would require touching dependencies or workflows, do not guess: reply with one concrete question and do not change any code.
+            If you are only asked a question, answer it without modifying files.
+            Before committing, follow the 'Definition of done' in CLAUDE.md. If a check fails and you cannot fix it, do not commit; explain the error instead.
+            Write commit messages in English, in the imperative mood (for example: Add dividir with zero-division check).
+            End your reply with: 1) what you changed and why, 2) files touched, 3) results of ruff, mypy and pytest."
