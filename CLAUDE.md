@@ -14,11 +14,12 @@ Keep this file short: the GitHub Action loads it on every run.
 Always run tools through uv so they come from the locked `.venv`:
 
 ```bash
-uv run ruff check --fix .
-uv run ruff format .
-uv run mypy
-uv run pytest
+uv run pre-commit run --all-files   # file hygiene, ruff check/format, uv.lock, mypy
+uv run pytest                        # tests + coverage (fails under 90%)
 ```
+
+pre-commit fixes some problems itself (whitespace, EOF, ruff fixes, formatting)
+and still exits non-zero so you notice. Run it again: the second run must pass.
 
 ## Conventions
 
@@ -34,4 +35,4 @@ uv run pytest
 
 ## Definition of done
 
-All four commands above pass with no changes left to format.
+Both commands above pass, and the second pre-commit run leaves no file changed.
