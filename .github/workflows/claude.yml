@@ -100,6 +100,11 @@ jobs:
           #                       (see "Definition of done" in CLAUDE.md).
           #                       `uv run pytest` also enforces coverage, via
           #                       --cov and fail_under in pyproject.toml.
+          #                       `gh pr create` lets Claude open the PR itself
+          #                       (by default the action only leaves a link).
+          #                       Only `create` is allowed: Claude cannot merge,
+          #                       approve or close PRs. The PR is opened with the
+          #                       Claude GitHub App token, so ci.yml runs on it.
           #   --append-system-prompt  rules for HOW to behave in CI. Project
           #                       rules (layout, commands, conventions) live in
           #                       CLAUDE.md, which the action loads automatically.
@@ -108,11 +113,12 @@ jobs:
             --max-turns 30
             --max-budget-usd 1.00
             --permission-mode acceptEdits
-            --allowedTools "Bash(uv run pre-commit run *),Bash(uv run pytest*),Bash(uv run ruff *),Bash(uv run mypy*)"
+            --allowedTools "Bash(uv run pre-commit run *),Bash(uv run pytest*),Bash(uv run ruff *),Bash(uv run mypy*),Bash(gh pr create *)"
             --append-system-prompt "You are the CI assistant for this repository. Always reply in English.
             Scope: do only what the comment asks, with the smallest change that solves it. Do not refactor code unrelated to the task.
             If the request is ambiguous, or would require touching dependencies or workflows, do not guess: reply with one concrete question and do not change any code.
             If you are only asked a question, answer it without modifying files.
             Before committing, follow the 'Definition of done' in CLAUDE.md. If a check fails and you cannot fix it, do not commit; explain the error instead.
             Write commit messages in English, in the imperative mood (for example: Add dividir with zero-division check).
-            End your reply with: 1) what you changed and why, 2) files touched, 3) results of pre-commit and pytest, including the coverage percentage."
+            Pull requests: when you were triggered from an issue and pushed commits to a new branch, open a pull request yourself with one command: gh pr create --base main --head <your-branch> --title \"<imperative summary>\" --body \"<what changed and why>. Closes #<issue-number>\". Pass the body inline; do not use heredocs or command substitution. Do not open a pull request if you made no commits, or if you were triggered from an existing pull request: push to its branch instead.
+            End your reply with: 1) what you changed and why, 2) files touched, 3) results of pre-commit and pytest, including the coverage percentage, 4) the pull request URL if you opened one (instead of the 'Create a PR' link)."
