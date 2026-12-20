@@ -7,10 +7,9 @@ name = "labs_claude_ci_practice"
 version = "0.1.0"
 description = "project of practice of pipelines using claude code"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
@@ -36,7 +35,7 @@ dev = [
 # ---------------------------------------------------------------- Ruff
 [tool.ruff]
 line-length = 88
-# target-version is inferred from requires-python (>=3.13).
+# target-version is inferred from requires-python (>=3.14).
 # `src` tells the import sorter which packages are first-party.
 src = ["src", "tests"]
 
