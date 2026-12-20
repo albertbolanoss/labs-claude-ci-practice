@@ -1,0 +1,59 @@
+# Git hooks that run on `git commit`, against the staged files only.
+#
+#   uv run pre-commit install            # once per clone: enable the git hook
+#   uv run pre-commit run --all-files    # run every hook on every file
+#   uv run pre-commit autoupdate         # bump every `rev` by hand
+#
+# Dependabot (package-ecosystem: pre-commit) keeps the `rev` values current,
+# so `autoupdate` is rarely needed. Guide: docs/pre-commit-guide.md
+minimum_pre_commit_version: "4.0.0"
+default_install_hook_types: [pre-commit]
+fail_fast: false                # run every hook so all problems show at once
+
+repos:
+  # Generic file hygiene: cheap checks that apply to any file type.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace       # fix: strip spaces at line ends
+      - id: end-of-file-fixer         # fix: exactly one newline at EOF
+      - id: mixed-line-ending         # fix: CRLF -> LF (matches .gitattributes)
+        args: [--fix=lf]
+      - id: check-yaml                # reject YAML that does not parse
+      - id: check-toml                # reject TOML that does not parse
+      - id: check-merge-conflict      # reject leftover <<<<<<< markers
+      - id: check-added-large-files   # reject binaries and datasets over 500 KB
+        args: [--maxkb=500]
+      - id: detect-private-key        # reject committed private keys
+      - id: debug-statements          # reject breakpoint() and pdb imports
+
+  # Lint first, then format: the linter's fixes can leave code that needs
+  # reformatting. Keep `rev` equal to the ruff pin in pyproject.toml so local
+  # hooks and CI agree.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      # Apply safe fixes, but still fail so you review them before committing.
+      - id: ruff-check
+        args: [--fix, --exit-non-zero-on-fix]
+      - id: ruff-format
+
+  # Validate only: fail if uv.lock is out of sync with pyproject.toml.
+  # Fix it with `uv lock`, then stage uv.lock.
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.14.0
+    hooks:
+      - id: uv-lock
+        args: [--check]
+
+  # mypy runs from the project environment (not an isolated pre-commit one)
+  # so it sees the real installed dependencies. It always checks the whole
+  # project (`files` in [tool.mypy]): types in one file depend on others.
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: uv run --frozen mypy
+        language: system
+        types: [python]
+        pass_filenames: false
