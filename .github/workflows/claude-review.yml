@@ -1,0 +1,208 @@
+# Automatic Claude code review for pull requests.
+#
+# How it works:
+#   1. A pull request is opened, reopened, marked ready for review, or gets new
+#      commits, and it touches reviewable files (see `paths` below).
+#   2. A cheap shell step (no tokens) builds the diff Claude will review:
+#        - first review: every change in the PR (full mode);
+#        - later pushes: only the commits since the last review (incremental
+#          mode). The last reviewed commit is read from a hidden marker in
+#          Claude's summary comment, so cancelled or skipped runs never leave
+#          commits unreviewed.
+#      Docs, Markdown and uv.lock are left out, and oversized diffs are skipped.
+#   3. Claude reads that diff, opens only the files it needs, posts one inline
+#      comment per verified problem and keeps a single summary comment updated.
+#
+# Token budget: Sonnet, at most 20 turns and USD 0.50 per run, a capped number
+# of inline comments, and no linters or full test runs (ci.yml does that).
+#
+# Opt out on a PR with the `skip-claude-review` label. To force a full review
+# again, delete Claude's summary comment and push a commit. To ask Claude
+# something about the PR, comment `@claude ...` (handled by claude.yml).
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    # Only changes that are worth a review. Keep in sync with REVIEW_PATHS.
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".pre-commit-config.yaml"
+      - ".github/**"
+
+# Deny everything by default; the job below grants only what it needs.
+permissions: {}
+
+# One review at a time per PR. A running review is not cancelled: it would
+# waste the tokens already spent. Pushes made meanwhile collapse into a single
+# queued run, which reviews everything since the last finished review.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  UV_FROZEN: "1"          # use uv.lock as-is; never re-resolve (same as ci.yml)
+  NO_COLOR: "1"           # unlike ci.yml: ANSI color codes are wasted tokens
+
+jobs:
+  review:
+    # Skip drafts, PRs from forks (secrets are not available there), PRs or
+    # pushes made by bots (Dependabot, Claude itself) and opted-out PRs.
+    # Commits pushed by a bot are still reviewed on the next human push,
+    # because the diff starts at the last reviewed commit.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type != 'Bot' &&
+      !contains(github.event.pull_request.labels.*.name, 'skip-claude-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # read the code
+      pull-requests: write # inline comments and the summary comment
+      issues: read # read earlier PR comments to find the last reviewed commit
+      id-token: write # OIDC token used to authenticate as the Claude GitHub App
+    steps:
+      # Check out the PR head (not the merge commit) so the files Claude opens
+      # have the same line numbers as the diff it comments on. Full history is
+      # needed to diff against the base and the last reviewed commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Decide what to review. Writes pr-review.diff and sets outputs used by
+      # the next steps; sets skip=true when there is nothing worth a review.
+      - name: Prepare diff
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_PATHS: src tests pyproject.toml .pre-commit-config.yaml .github
+          MAX_CHANGED_LINES: "800" # bigger diffs cost too much to review well
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Claude review skipped::$1"
+            echo "Claude review skipped: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          # Latest summary comment left by a bot with the marker
+          # "<!-- claude-review SHA -->". Output: "<comment id> <sha>".
+          previous=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.user.type == "Bot")
+                  | (.body | capture("<!-- claude-review (?<sha>[0-9a-f]{40}) -->")) as $m
+                  | "\(.id) \($m.sha)"' | tail -n 1)
+          comment_id="${previous%% *}"
+          last_sha="${previous#* }"
+
+          # Files this PR changes, limited to reviewable paths.
+          read -r -a paths <<< "$REVIEW_PATHS"
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" > "$RUNNER_TEMP/files.txt"
+          mapfile -t files < "$RUNNER_TEMP/files.txt"
+          [ "${#files[@]}" -gt 0 ] || skip "the PR changes no reviewable files."
+
+          # Incremental review when the last reviewed commit is still in the
+          # branch history; full review otherwise (first run, or a force-push
+          # rewrote history). Limiting the diff to the PR's files keeps changes
+          # merged in from main out of the incremental diff.
+          if [ -n "$previous" ] && git merge-base --is-ancestor "$last_sha" "$HEAD_SHA" 2>/dev/null; then
+            [ "$last_sha" != "$HEAD_SHA" ] || skip "commit $HEAD_SHA was already reviewed."
+            mode=incremental
+            range="$last_sha..$HEAD_SHA"
+          else
+            mode=full
+            range="$BASE_SHA...$HEAD_SHA"
+          fi
+
+          git diff --unified=5 "$range" -- "${files[@]}" > pr-review.diff
+          [ -s pr-review.diff ] || skip "no reviewable changes since the last review."
+
+          # Binary files show "-" in --numstat; awk counts them as 0.
+          changed=$(git diff --numstat "$range" -- "${files[@]}" | awk '{ n += $1 + $2 } END { print n + 0 }')
+          [ "$changed" -le "$MAX_CHANGED_LINES" ] ||
+            skip "$changed changed lines (limit $MAX_CHANGED_LINES). Split the PR or ask @claude to review specific files."
+
+          # Update the existing summary comment instead of adding a new one on
+          # every push. Claude may only run the exact command for this PR.
+          if [ -n "$comment_id" ]; then
+            summary_cmd="gh api --method PATCH repos/$REPO/issues/comments/$comment_id -f body=\"<markdown>\""
+            summary_tool="Bash(gh api --method PATCH repos/$REPO/issues/comments/$comment_id *)"
+          else
+            summary_cmd="gh pr comment $PR_NUMBER --body \"<markdown>\""
+            summary_tool="Bash(gh pr comment $PR_NUMBER *)"
+          fi
+
+          {
+            echo "skip=false"
+            echo "mode=$mode"
+            echo "range=$range"
+            echo "changed=$changed"
+            echo "summary_cmd=$summary_cmd"
+            echo "summary_tool=$summary_tool"
+          } >> "$GITHUB_OUTPUT"
+          echo "Claude review: $mode, $range, $changed changed lines." >> "$GITHUB_STEP_SUMMARY"
+
+      # Same environment as ci.yml, so Claude can run a targeted test to
+      # confirm a suspected bug. Costs runner time only, never tokens.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.diff.outputs.skip != 'true'
+        with:
+          enable-cache: true
+      - if: steps.diff.outputs.skip != 'true'
+        run: uv sync --locked
+
+      - uses: anthropics/claude-code-action@v1
+        if: steps.diff.outputs.skip != 'true'
+        with:
+          # Use ONE of these two secrets (API key or Claude subscription token).
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Show Claude's report in the job summary (no extra tokens).
+          display_report: true
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+            Review mode: ${{ steps.diff.outputs.mode }} (${{ steps.diff.outputs.range }}, ${{ steps.diff.outputs.changed }} changed lines).
+
+            The diff to review is in `pr-review.diff` at the repository root. Docs, Markdown and uv.lock are already left out.
+            In incremental mode the diff holds only the commits pushed since your last review: earlier changes were already reviewed, do not comment on them again.
+            The working tree is the PR head, so line numbers in the files match the diff.
+
+            1. Read `pr-review.diff`. Run `gh pr view ${{ github.event.pull_request.number }} --json title,body` only if the diff does not make the intent clear.
+            2. Open other files only to confirm a suspected problem (callers, the module under test). Do not explore the repository and do not read docs/.
+            3. Report only real problems you have verified: logic errors, unhandled edge cases, security issues, missing tests for new behavior, and broken rules from CLAUDE.md (type hints, docstrings, exceptions for invalid input).
+               Do not comment on style or formatting, and do not run linters or the full test suite: ci.yml already does. If running code is the only way to confirm a bug, run one existing test: `uv run pytest --no-cov -q <path>::<test>`.
+            4. Post each problem as an inline comment on the affected line with mcp__github_inline_comment__create_inline_comment, passing confirmed: true.
+               Start with the severity in bold (**Bug**, **Security**, **Tests** or **Convention**), explain in at most three sentences and propose a fix, as a ```suggestion block when it fits in a few lines.
+               Post at most 8 inline comments. If you find more, keep the most severe and list the rest in the summary.
+            5. Finish with exactly one summary comment, using this command: ${{ steps.diff.outputs.summary_cmd }}
+               Keep it short: a one-line verdict, the number of problems per severity and at most 5 bullets. If you found nothing, say so in one line.
+               The body must end with this exact line, which records what was reviewed:
+               <!-- claude-review ${{ github.event.pull_request.head.sha }} -->
+
+            Write in English. Do not reply with review text outside these GitHub comments.
+          # Flags passed to the Claude Code CLI:
+          #   --model           sonnet: good quality/cost balance for reviews
+          #   --max-turns       read the diff, a few files, up to 8 comments and
+          #                     the summary fit in about 15 turns
+          #   --max-budget-usd  spending cap per run (it can overshoot a little)
+          #   --permission-mode dontAsk: deny anything not listed below
+          #   --allowedTools    read-only file tools, the inline comment tool,
+          #                     `gh pr view`, a targeted pytest, and the single
+          #                     summary command prepared in the step above.
+          #                     No Edit/Write: this job never changes code.
+          claude_args: |
+            --model sonnet
+            --max-turns 30
+            --max-budget-usd 1.00
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view *),Bash(uv run pytest --no-cov *),${{ steps.diff.outputs.summary_tool }}"
