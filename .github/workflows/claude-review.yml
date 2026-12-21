@@ -2,7 +2,9 @@
 #
 # How it works:
 #   1. A pull request is opened, reopened, marked ready for review, or gets new
-#      commits, and it touches reviewable files (see `paths` below).
+#      commits, and it touches reviewable files (see `paths` below). That
+#      includes the pull requests Claude opens from issues through claude.yml
+#      and the commits it pushes when asked with "@claude".
 #   2. A cheap shell step (no tokens) builds the diff Claude will review:
 #        - first review: every change in the PR (full mode);
 #        - later pushes: only the commits since the last review (incremental
@@ -13,7 +15,7 @@
 #   3. Claude reads that diff, opens only the files it needs, posts one inline
 #      comment per verified problem and keeps a single summary comment updated.
 #
-# Token budget: Sonnet, at most 20 turns and USD 0.50 per run, a capped number
+# Token budget: Sonnet, at most 30 turns and USD 1.00 per run, a capped number
 # of inline comments, and no linters or full test runs (ci.yml does that).
 #
 # Opt out on a PR with the `skip-claude-review` label. To force a full review
@@ -48,14 +50,16 @@ env:
 
 jobs:
   review:
-    # Skip drafts, PRs from forks (secrets are not available there), PRs or
-    # pushes made by bots (Dependabot, Claude itself) and opted-out PRs.
-    # Commits pushed by a bot are still reviewed on the next human push,
-    # because the diff starts at the last reviewed commit.
+    # Skip drafts, PRs from forks (secrets are not available there), events
+    # sent by bots other than Claude (Dependabot runs get no secrets either)
+    # and opted-out PRs. Claude's own events are reviewed: the issue -> PR
+    # flow of claude.yml opens PRs as claude[bot], and skipping them left
+    # those PRs without any review. This cannot loop: the review only
+    # comments, and claude.yml ignores comments written by bots.
     if: >-
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.sender.type != 'Bot' &&
+      (github.event.sender.type != 'Bot' || github.event.sender.login == 'claude[bot]') &&
       !contains(github.event.pull_request.labels.*.name, 'skip-claude-review')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -154,6 +158,9 @@ jobs:
 
       # Same environment as ci.yml, so Claude can run a targeted test to
       # confirm a suspected bug. Costs runner time only, never tokens.
+      # On PRs whose author is a bot (the ones Claude opens) the action
+      # denies `uv` commands (restrict_untrusted_prs), so there the review
+      # is static; ci.yml still runs the whole test suite on them.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: steps.diff.outputs.skip != 'true'
         with:
@@ -167,6 +174,10 @@ jobs:
           # Use ONE of these two secrets (API key or Claude subscription token).
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The action fails any run started by a bot that is not listed here
+          # ("Workflow initiated by non-human actor"). List only the Claude
+          # GitHub App, to match the `if:` above. Never use '*'.
+          allowed_bots: claude[bot]
           # Show Claude's report in the job summary (no extra tokens).
           display_report: true
           prompt: |

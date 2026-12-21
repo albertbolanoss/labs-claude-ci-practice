@@ -29,8 +29,12 @@ permissions: {}
 # One run at a time per issue/PR. A second "@claude" waits for the first one
 # instead of racing it on the same branch. Runs are not cancelled midway,
 # so a half-made commit is never left behind.
+# A group keeps only one waiting run, and a newer run cancels it. Events sent
+# by bots (Claude's own replies, the comments of claude-review.yml) get a
+# group of their own, so they never cancel a "@claude" request waiting here
+# and never wait behind a running job. Their job is skipped anyway (`if:`).
 concurrency:
-  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}${{ github.event.sender.type == 'Bot' && format('-bot-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 env:
@@ -39,13 +43,22 @@ env:
 
 jobs:
   claude:
-    # Run only when "@claude" actually appears in the text that triggered the
+    # Run only when a person writes "@claude" in the text that triggered the
     # event. Without this, every comment in the repo would start a runner.
+    # GitHub cannot filter comments by their text before starting a workflow,
+    # so every comment still creates a run, and this job shows as skipped in
+    # the Actions tab when the comment has no "@claude". That is expected:
+    # Claude's own replies and the reviews of claude-review.yml land there.
+    # Events sent by bots are ignored. The action would refuse them anyway
+    # (after starting a runner), and this keeps the two workflows from
+    # triggering each other.
     if: >-
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
-      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      github.event.sender.type != 'Bot' && (
+        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+        (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
