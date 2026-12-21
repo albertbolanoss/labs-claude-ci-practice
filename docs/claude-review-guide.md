@@ -21,9 +21,16 @@ The first phase exists so you pay for tokens only when there is something worth 
 
 The review does not repeat the work of `ci.yml`: it does not run linters or the full test suite.
 
+The usual cycle in this repository:
+
+1. You open an issue that mentions `@claude`. `claude.yml` implements it, runs the checks and opens a pull request. If the issue is unclear, Claude asks a question and changes nothing: answer it in a comment that mentions `@claude`.
+2. The pull request starts `ci.yml` and this review.
+3. To fix what the review found, comment `@claude <what to change>` on the pull request. Claude pushes commits, and the review checks only those commits.
+4. You merge when CI passes and the review has nothing left to fix.
+
 ## How it works
 
-1. A pull request is opened, reopened, marked ready for review, or gets new commits.
+1. A pull request is opened, reopened, marked ready for review, or gets new commits, by a person or by Claude through `claude.yml`.
 2. GitHub checks the trigger filters and the job conditions. If any fails, nothing runs.
 3. The **Prepare diff** step finds the last commit Claude reviewed and writes the diff to review to `pr-review.diff`.
 4. If there is nothing worth a review, the step stops the job there, and no tokens are spent.
@@ -65,7 +72,7 @@ Before GitHub assigns a runner, it checks four conditions. If any fails, the job
 
 1. `!draft`: the pull request is not a draft.
 2. `head.repo.full_name == github.repository`: the pull request does not come from a fork. Forks have no access to the secrets, so the review would fail anyway.
-3. `sender.type != 'Bot'`: a bot did not trigger the event (Dependabot, or Claude through `claude.yml`).
+3. `sender.type != 'Bot' || sender.login == 'claude[bot]'`: a person or Claude triggered the event. Other bots, such as Dependabot, are skipped, because their runs get no secrets. Claude is let through so that the pull requests it opens from issues, and the commits it pushes, are reviewed too.
 4. No `skip-claude-review` label: this label is your switch to turn the review off for one pull request.
 
 ### Job permissions
@@ -157,7 +164,7 @@ The script passes `mode`, `range`, `changed`, `summary_cmd` and `summary_tool` t
 
 This step works as in the other workflows. It installs uv and Python, and `uv sync --locked` creates `.venv` with the exact versions from the lockfile. It runs only if the previous step did not skip.
 
-The environment lets Claude run one specific test when it needs to confirm a bug. It costs runner time, not tokens.
+The environment lets Claude run one specific test when it needs to confirm a bug. It costs runner time, not tokens. On pull requests that Claude opened, the action denies `uv` commands because their author is a bot, so the review there reads the code without running it. `ci.yml` still runs every test on them.
 
 ### Step 4: Claude reviews the diff
 
@@ -181,6 +188,10 @@ The prompt gives Claude five steps:
 | `--permission-mode dontAsk` | Denies anything that is not in the allowed list |
 | `--allowedTools` | The allowed list: read files, comment on lines, run `gh pr view`, run one targeted pytest and run the summary command. **Claude cannot edit code.** |
 
+#### `allowed_bots`
+
+The action fails any run that a bot starts ("Workflow initiated by non-human actor") unless the bot is in `allowed_bots`. The workflow lists only `claude[bot]`, the same bot that the job conditions let through. Never set it to `'*'`: that would let any GitHub App start a review.
+
 ## Example: one pull request over time
 
 | Moment | What happens | Spends tokens? |
@@ -188,8 +199,8 @@ The prompt gives Claude five steps:
 | You open the pull request with 2 commits | No marker, so the review is **full**. Claude reviews everything and leaves a summary with the marker of commit 2 | Yes |
 | You push commit 3 | The script finds the marker of commit 2, so the review is **incremental** and covers commit 3 only. Claude **edits** the same summary | Yes, fewer |
 | You push a change to `README.md` only | `paths:` filters it out, and the workflow does not start | No |
-| Claude pushes commit 4 (through `@claude`) | A bot triggered the event, so the job does not run | No |
-| You push commit 5 | Incremental from the marker (commit 3), so it reviews commits 4 **and** 5 | Yes |
+| Claude pushes commit 4 (through `@claude`) | Claude's events are reviewed too: **incremental**, commit 4 only | Yes, fewer |
+| You push commit 5 | Incremental from the marker (commit 4), so it reviews commit 5 only | Yes, fewer |
 | You run `git push --force` | The marker is no longer in the history, so the review is **full** again | Yes |
 | You add the `skip-claude-review` label | The workflow no longer runs on that pull request | No |
 
@@ -205,7 +216,8 @@ The prompt gives Claude five steps:
 ## Notes for this repository
 
 - **Create the label first.** The `skip-claude-review` label must exist in the repository before anyone can add it to a pull request.
-- **Pull requests that Claude opens are not reviewed automatically.** Claude opens them from `claude.yml` as a bot, and the job skips bot events. Commits that Claude pushes to a pull request are reviewed on the next human push.
+- **Pull requests that Claude opens are reviewed too.** When `claude.yml` turns an issue into a pull request, this review runs on it as on any other, in a separate run that does not share the context in which Claude wrote the code. The two workflows cannot trigger each other in a loop: the review only posts comments, and `claude.yml` ignores comments written by bots.
+- **Skipped `Claude` runs are expected.** Every comment, including Claude's own replies and this review's comments, starts a `claude.yml` run. Its job is skipped unless a person wrote `@claude`.
 - **Keep the paths in sync.** `paths:` under `on:` and `REVIEW_PATHS` in **Prepare diff** list the same paths. If you change one, change the other.
 - **Reviews are in English.** To change the language, edit the `Write in English` line in the prompt.
 
