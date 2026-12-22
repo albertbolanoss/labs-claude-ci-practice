@@ -100,10 +100,14 @@ jobs:
             exit 0
           }
 
-          # Latest summary comment left by a bot with the marker
+          # Latest summary comment left by claude[bot] with the marker
           # "<!-- claude-review SHA -->". Output: "<comment id> <sha>".
+          # Only claude[bot]'s comments count: other bots also comment here
+          # (github-actions[bot] for claude-ci-doctor.yml), and a planted
+          # marker would make this review skip commits.
+          # shellcheck disable=SC2016 # $m is a jq variable, quoted on purpose
           previous=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
-            --jq '.[] | select(.user.type == "Bot")
+            --jq '.[] | select(.user.login == "claude[bot]")
                   | (.body | capture("<!-- claude-review (?<sha>[0-9a-f]{40}) -->")) as $m
                   | "\(.id) \($m.sha)"' | tail -n 1)
           comment_id="${previous%% *}"

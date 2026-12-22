@@ -15,6 +15,7 @@ Claude here **acts**: it edits files, runs commands and pushes commits. The work
 | `claude.yml` (this guide) | Someone writes `@claude` | Edit code, run checks, commit, open a pull request |
 | `claude-review.yml` | A pull request changes code or configuration | Read and comment; no edits |
 | `claude-gate.yml` | Every pull request | Answer with JSON; no tools at all |
+| `claude-ci-doctor.yml` | `ci.yml` fails on a pull request | Answer with JSON; no tools at all |
 | `ci.yml` | Every push and pull request | No Claude; Ruff, mypy and pytest |
 
 The pull requests Claude opens go through `ci.yml`, the review and the gate like any other.
@@ -108,7 +109,7 @@ Claude can never create, edit or overwrite a file under `ci/` or `.github/`, wha
 
 ### Why
 
-Those two folders control CI. `.github/workflows/` holds the workflows, and `ci/` holds the scripts of the merge gate. For `pull_request` events, GitHub runs both **from the pull request**, with secrets in their environment. A pull request that edits `ci/ask.sh` would change the gate that judges it, and could even read the token.
+Those two folders control CI. `.github/workflows/` holds the workflows, and `ci/` holds the scripts of the merge gate and the CI doctor. For `pull_request` events, GitHub runs the workflows and the gate's scripts **from the pull request**, with secrets in their environment. A pull request that edits `ci/ask.sh` would change the gate that judges it, and could even read the token.
 
 Only people with write access can open such a pull request, and Claude is one of them. The realistic path is prompt injection: text in an issue misleads Claude, Claude edits `ci/ask.sh` in its pull request, and the gate runs that script with the token. The gate found this weakness itself on its first run (see [Hardening after the first run](claude-gate-guide.md#hardening-after-the-first-run)).
 
@@ -149,6 +150,7 @@ Edit `--disallowedTools` in `claude_args`, for example `"Edit(ci/**),Edit(.githu
 | Change a pull request | Comment `@claude <what to change>` on it; Claude pushes to the same branch |
 | Ask a question | `@claude <question>`; Claude answers without changing files |
 | Follow a run | `gh run watch`, or the link in Claude's comment |
+| Fix a failing CI run | Read the [CI doctor's](claude-ci-doctor-guide.md) comment, then comment `@claude fix the CI failure described above` |
 | Change a workflow or `ci/` | Do it yourself: Claude will say it cannot |
 
 If a request is ambiguous, or needs dependency or workflow changes, Claude replies with one question and changes nothing. Answer in a comment that mentions `@claude`.

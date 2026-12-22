@@ -21,6 +21,7 @@ Because the decision is code, it is predictable, reviewable and tested. Claude's
 | `claude-review.yml` | Pull requests with reviewable changes | Comments on bugs, security issues and missing tests | No, it only comments |
 | `claude-gate.yml` (this guide) | Every pull request | Judges risk and passes or fails a check | Yes, in `block` mode |
 | `claude.yml` | Someone writes `@claude` | Answers questions and changes code on request | No |
+| `claude-ci-doctor.yml` | `ci.yml` fails on a pull request | Explains the failure and how to fix it | No, it only comments |
 
 The review and the gate look at the same pull request with different goals. The review helps you improve the code, with comments and suggestions. The gate gives a yes or no that branch protection can enforce. The gate ignores everything CI or the review already covers: style, types, failing or missing tests.
 
@@ -29,7 +30,7 @@ The review and the gate look at the same pull request with different goals. The 
 | File | Role |
 | --- | --- |
 | `.github/workflows/claude-gate.yml` | Wires everything together on GitHub |
-| `ci/ask.sh` | Calls `claude -p` with every hardening option, in one place |
+| `ci/ask.sh` | Calls `claude -p` with every hardening option, in one place; shared with the CI doctor |
 | `ci/prompts/gate.md` | Tells Claude what to look for and how to rate it |
 | `ci/schemas/gate.json` | The exact shape of Claude's answer |
 | `ci/verdict.py` | Applies the rule: summary, annotations, exit code |
@@ -145,7 +146,7 @@ The step first checks that the `CLAUDE_CODE_OAUTH_TOKEN` secret exists and fails
 bash ci/ask.sh ci/prompts/gate.md ci/schemas/gate.json < pr.diff > gate.json
 ```
 
-`ci/ask.sh` is generic: a prompt, a schema and data on stdin in, a JSON answer on stdout out. What it does, in order:
+`ci/ask.sh` is generic, and the [CI doctor](claude-ci-doctor-guide.md) uses it too: a prompt, a schema and data on stdin in, a JSON answer on stdout out. Before anything else, it drops credential variables that are empty, so a secret that is not set never reaches Claude Code. What it does, in order:
 
 1. **Checks the input.** An empty input or one over 400,000 bytes (`CLAUDE_MAX_BYTES`) exits with code 2. A huge diff costs a lot and gets a worse analysis, so split the pull request.
 2. **Moves to an empty temporary folder.** Without `--bare`, Claude Code loads `CLAUDE.md`, `.claude/` settings and `.mcp.json` from the folder it runs in, and in the checkout those files come **from the pull request**. A pull request could edit them to steer the answer or start a program. From an empty folder, there is nothing to load. The docs do not say whether `--setting-sources user` alone skips `CLAUDE.md`, so the script does not depend on it.

@@ -1,0 +1,178 @@
+# Claude CI doctor: explain why CI failed on a pull request, and how to fix it.
+#
+# How it works:
+#   1. ci.yml fails on a pull request from this repository. GitHub then starts
+#      this workflow (`workflow_run`) from the DEFAULT branch, with secrets and
+#      a write token, so it never checks out or runs pull request code. Its
+#      only input is the failed CI logs, read as data.
+#   2. A shell step (no tokens) skips stale runs, downloads the logs of the
+#      failed steps, and ci/doctor.py compacts them: no repeated prefixes or
+#      timestamps, at most the last 100,000 characters.
+#   3. ci/ask.sh, shared with the gate, sends the logs to `claude -p` with NO
+#      tools. Claude answers with JSON that must match ci/schemas/doctor.json.
+#   4. ci/doctor.py, a uv script, writes the comment and applies the re-run
+#      rule written in code: re-run the failed jobs only when Claude is sure
+#      (confidence of at least 0.8) that the failure is infrastructure
+#      (network, runner), and only on the first attempt, so it cannot loop.
+#   5. The comment is posted on the pull request, or replaces the doctor's
+#      previous comment there, and the failed jobs are re-run if the rule says so.
+#
+# Claude diagnoses, code decides. To get the failure fixed, a person comments
+# `@claude fix the CI failure described above` on the pull request (claude.yml).
+#
+# Credential: like claude.yml and claude-review.yml, store ONE of these
+# secrets: CLAUDE_CODE_OAUTH_TOKEN (Claude subscription, from
+# `claude setup-token`) or ANTHROPIC_API_KEY (Console, billed per token).
+# If both exist, the API key wins.
+#
+# GitHub runs `workflow_run` workflows only from the default branch: this file
+# does nothing until it is on main.
+# Guide: docs/claude-ci-doctor-guide.md
+name: Claude CI doctor
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] never checks out or runs pull request code; the logs are read only as data
+    workflows: [CI] # the `name:` of ci.yml; keep both in sync
+    types: [completed]
+
+# Deny everything by default; the job below grants only what it needs.
+permissions: {}
+
+# One diagnosis at a time per branch, which means per pull request. A newer
+# CI result cancels the diagnosis still running for an older one, which would
+# be stale. The repository is part of the key, so a fork's branch with the
+# same name can never cancel a diagnosis of yours.
+concurrency:
+  group: claude-ci-doctor-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+# No UV_FROZEN, like the gate: this workflow never installs the project.
+env:
+  NO_COLOR: "1"           # plain logs; color codes would only add noise
+
+jobs:
+  diagnose:
+    # Only failed CI runs of pull requests from this repository. Every other
+    # CI completion (success, cancellation, a push to main) still creates a
+    # run of this workflow, skipped in seconds. Fork pull requests are skipped
+    # on purpose: anyone can open one, and each diagnosis uses your Claude
+    # plan. GitHub also leaves their `pull_requests` list empty.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out ci/ from the default branch
+      actions: write # read the failed logs and re-run the failed jobs
+      pull-requests: write # post or update the comment
+    # Values from the event reach the scripts through env, never inside `run:`.
+    env:
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # The default branch, never the pull request: this job holds secrets.
+      # Pinned to the same commit SHA as ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ci/doctor.py is a uv script (PEP 723 header): `uv run` gives it the
+      # Python from .python-version and installs nothing else, so no cache.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # Free checks first (no tokens). The pull request comes from the event
+      # file. A run linked to no pull request, or to one that was closed or got
+      # new commits, is skipped: a newer CI run will report, so this diagnosis
+      # would be stale.
+      - name: Prepare logs
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Claude CI doctor skipped::$1"
+            echo "Claude CI doctor skipped: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          pr_number=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
+          [[ "$pr_number" =~ ^[0-9]+$ ]] || skip "the CI run is not linked to a pull request."
+          pr=$(gh pr view "$pr_number" --json state,headRefOid --jq '.state + " " + .headRefOid')
+          [ "${pr%% *}" = "OPEN" ] || skip "pull request #$pr_number is no longer open."
+          [ "${pr#* }" = "$HEAD_SHA" ] || skip "pull request #$pr_number has newer commits; their CI run will report."
+
+          # Logs of the failed steps of this attempt only.
+          gh run view "$RUN_ID" --attempt "$RUN_ATTEMPT" --log-failed > "$RUNNER_TEMP/raw.log"
+          uv run ci/doctor.py log "$RUNNER_TEMP/raw.log" "$RUNNER_TEMP/failed.log"
+          [ -s "$RUNNER_TEMP/failed.log" ] || skip "the run has no logs from failed steps."
+
+          {
+            echo "skip=false"
+            echo "pr_number=$pr_number"
+          } >> "$GITHUB_OUTPUT"
+          echo "Claude CI doctor: pull request #$pr_number, $(wc -c < "$RUNNER_TEMP/failed.log") bytes of failed-step logs." >> "$GITHUB_STEP_SUMMARY"
+
+      # Claude Code is distributed through npm (Node is preinstalled on the
+      # runner); uv cannot install it. Same pinned version as the gate.
+      - name: Install Claude Code
+        if: steps.prepare.outputs.skip != 'true'
+        run: npm install -g @anthropic-ai/claude-code@2.1.345 # zizmor: ignore[adhoc-packages] exact version, and npm never changes a published version
+
+      # ci/ask.sh drops the secret that is not set (it arrives empty), so
+      # Claude Code only sees the one that exists.
+      - name: Diagnose
+        if: steps.prepare.outputs.skip != 'true'
+        env:
+          # Use ONE of these two secrets (API key or Claude subscription token).
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error title=Claude CI doctor::No Claude credential. Set the CLAUDE_CODE_OAUTH_TOKEN or the ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+          bash ci/ask.sh ci/prompts/doctor.md ci/schemas/doctor.json \
+            < "$RUNNER_TEMP/failed.log" > "$RUNNER_TEMP/diagnosis.json"
+
+      # Apply the rule: write the comment, decide the re-run (output `rerun`).
+      - name: Write comment
+        id: decide
+        if: steps.prepare.outputs.skip != 'true'
+        run: uv run ci/doctor.py comment "$RUNNER_TEMP/diagnosis.json" "$RUNNER_TEMP/comment.md"
+
+      # One doctor comment per pull request, replaced on every new failure.
+      # It is found by the marker on its first line, and only among comments
+      # by github-actions[bot] (this job's token), so nobody can plant one.
+      # Comments made with this token never trigger other workflows.
+      - name: Post comment
+        if: steps.prepare.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          comment_id=$(gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-ci-doctor -->"))) | .id' | tail -n 1)
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$comment_id" -F "body=@$RUNNER_TEMP/comment.md" --silent
+          else
+            gh api --method POST "repos/$GH_REPO/issues/$PR_NUMBER/comments" -F "body=@$RUNNER_TEMP/comment.md" --silent
+          fi
+
+      # Only when ci/doctor.py said so: infrastructure, sure, first attempt.
+      - name: Re-run failed jobs
+        if: steps.decide.outputs.rerun == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run rerun "$RUN_ID" --failed

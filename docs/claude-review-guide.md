@@ -18,6 +18,8 @@ The first phase exists so you pay for tokens only when there is something worth 
 | `ci.yml` | On every push and pull request | Runs Ruff, mypy and pytest; this is the gate that counts |
 | `claude-review.yml` (this guide) | When a pull request gets reviewable changes | Comments on bugs, security issues and missing tests |
 | `claude.yml` | When someone writes `@claude` | Answers questions and changes code on request |
+| `claude-gate.yml` | On every pull request | Passes or fails a risk check ([guide](claude-gate-guide.md)) |
+| `claude-ci-doctor.yml` | When `ci.yml` fails on a pull request | Explains the failure in a comment ([guide](claude-ci-doctor-guide.md)) |
 
 The review does not repeat the work of `ci.yml`: it does not run linters or the full test suite.
 
@@ -110,7 +112,7 @@ Every time Claude finishes a review, it leaves a summary comment that ends with 
 
 The script reads the comments on the pull request and looks for the latest one that:
 
-- was written by a **bot**, so a person cannot fake it, and
+- was written by **`claude[bot]`**, so neither a person nor another bot can fake it, and
 - contains that marker.
 
 From that comment, it takes two values:
