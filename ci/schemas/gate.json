@@ -1,0 +1,50 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "One or two sentences: what the pull request changes and its overall risk."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Risky changes, most severe first, at most 10. Empty when nothing is risky.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "severity", "confidence", "category", "title", "explanation"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Path from the repository root, as after 'b/' in the diff header, without the 'b/' prefix."
+          },
+          "line": {
+            "type": "integer",
+            "description": "Line number in the new version of the file. 0 for a deleted file or a finding about the whole file."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["high", "medium", "low"]
+          },
+          "confidence": {
+            "type": "number",
+            "description": "From 0 to 1: how sure you are that the problem is real, judging from the diff alone."
+          },
+          "category": {
+            "type": "string",
+            "enum": ["security", "secret", "bug", "breaking-change", "dependency", "ci"]
+          },
+          "title": {
+            "type": "string",
+            "description": "The problem in a few words, at most 120 characters."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "What is wrong, why it matters and how to fix it, in at most three sentences."
+          }
+        }
+      }
+    }
+  }
+}
