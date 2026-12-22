@@ -1,0 +1,127 @@
+# Claude gate: approve or block a pull request according to its risk.
+#
+# How it works:
+#   1. A pull request is opened, reopened, marked ready for review, or gets new
+#      commits. Unlike claude-review.yml there is no `paths:` filter: a required
+#      check that never starts stays pending and blocks the pull request.
+#   2. A shell step (no tokens) writes the diff the merge would bring into the
+#      base branch. uv.lock is left out: it is generated and huge.
+#   3. ci/ask.sh sends that diff to `claude -p` with NO tools. Claude can only
+#      answer, with JSON that must match ci/schemas/gate.json.
+#   4. ci/verdict.py, a uv script, applies the rule written in code: it writes
+#      a table to the job summary, marks each finding on its line of the PR,
+#      and fails the job only when GATE_MODE is `block` and a finding has
+#      severity `high` with confidence of at least 0.8.
+#
+# Claude finds, code decides. Anything unexpected (no credential, an empty or
+# invalid answer, turns or budget used up) fails the job: when in doubt, fail.
+#
+# Credential: CLAUDE_CODE_OAUTH_TOKEN, a Claude Pro subscription token created
+# with `claude setup-token`. Runs use your subscription, not a Console API key.
+#
+# Modes: set the repository variable GATE_MODE to `report` (default: findings
+# never fail the job) or `block`: gh variable set GATE_MODE --body block
+# Guide: docs/claude-gate-guide.md
+name: Claude gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# Deny everything by default; the job below grants only what it needs.
+permissions: {}
+
+# Only the latest commit of a pull request matters to a gate, so a new push
+# cancels the run still analyzing the previous one.
+concurrency:
+  group: claude-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# No UV_FROZEN here, unlike the other workflows: this one never installs the
+# project, so uv.lock is not used (uv would only warn that it ignores it).
+env:
+  NO_COLOR: "1"           # plain logs; color codes would only add noise
+
+jobs:
+  gate:
+    # Skip drafts, PRs from forks (secrets are not available there) and events
+    # sent by bots other than Claude, such as Dependabot, whose runs get no
+    # secrets either. Same rule as claude-review.yml: pull requests that
+    # Claude opens through claude.yml are gated like any other.
+    # A job skipped by `if:` counts as passed for a required check, so these
+    # pull requests need a human review.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.sender.type != 'Bot' || github.event.sender.login == 'claude[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # read the code; annotations and the summary need nothing else
+    steps:
+      # The default ref of a pull_request run is the merge commit GitHub
+      # creates for the PR: HEAD^1 is the base branch, HEAD^2 the PR head.
+      # Depth 2 fetches that commit and both parents, which is all the diff
+      # needs. Pinned to the same commit SHA as ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # Diff of what merging would add to the base branch. An empty diff
+      # (for example, a PR that only touches uv.lock) has nothing to analyze,
+      # so the gate passes without spending tokens. Oversized diffs make
+      # ci/ask.sh fail later: split the PR.
+      - name: Prepare diff
+        id: diff
+        run: |
+          set -euo pipefail
+          git diff --unified=5 HEAD^1 HEAD -- . ':(exclude)uv.lock' > "$RUNNER_TEMP/pr.diff"
+          if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Claude gate skipped::The pull request has no changes to analyze (uv.lock is left out)."
+            echo "Claude gate skipped: no changes to analyze." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          git diff --stat HEAD^1 HEAD -- . ':(exclude)uv.lock' | tail -n 1
+
+      # Claude Code is distributed through npm (Node is preinstalled on the
+      # runner); uv cannot install it. The exact version is pinned so an update
+      # never changes the gate unless you decide it. Dependabot cannot bump a
+      # version inside `run:`: update it by hand.
+      - name: Install Claude Code
+        if: steps.diff.outputs.skip != 'true'
+        run: npm install -g @anthropic-ai/claude-code@2.1.345 # zizmor: ignore[adhoc-packages] exact version, and npm never changes a published version
+
+      # Only the subscription token reaches this step. Do NOT add
+      # ANTHROPIC_API_KEY next to it: `claude -p` always prefers an API key
+      # when one is present, and the runs would be billed to Console instead.
+      - name: Analyze
+        if: steps.diff.outputs.skip != 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error title=Claude gate::The CLAUDE_CODE_OAUTH_TOKEN secret is missing. Create it with 'claude setup-token', then 'gh secret set CLAUDE_CODE_OAUTH_TOKEN'."
+            exit 1
+          fi
+          bash ci/ask.sh ci/prompts/gate.md ci/schemas/gate.json \
+            < "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/gate.json"
+
+      # Install uv. ci/verdict.py is a uv script (PEP 723 header): `uv run`
+      # gives it the Python from .python-version and installs neither the
+      # project nor its dependencies, so no cache is needed.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.diff.outputs.skip != 'true'
+        with:
+          enable-cache: false
+
+      # Apply the rule. GATE_MODE comes from a repository variable; any value
+      # other than `report` or `block` fails the job instead of guessing.
+      - name: Decide
+        if: steps.diff.outputs.skip != 'true'
+        env:
+          GATE_MODE: ${{ vars.GATE_MODE || 'report' }}
+        run: uv run ci/verdict.py "$RUNNER_TEMP/gate.json"
