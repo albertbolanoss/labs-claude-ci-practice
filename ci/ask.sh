@@ -5,12 +5,15 @@
 #
 # Claude runs with no tools: it can only read the prompt and the data, and
 # answer with JSON that matches the schema. Every hardening option lives here,
-# in one place, so CI and your terminal call Claude the same way.
-# Guide: docs/claude-gate-guide.md
+# in one place, so every workflow and your terminal call Claude the same way.
+# Used by claude-gate.yml and claude-ci-doctor.yml.
+# Guides: docs/claude-gate-guide.md, docs/claude-ci-doctor-guide.md
 #
-# Credentials: whatever `claude` finds. In CI that is CLAUDE_CODE_OAUTH_TOKEN
-# (a Claude subscription token); on your machine, your `claude` login.
-# --bare is not used on purpose: it ignores subscription tokens.
+# Credentials: whatever `claude` finds. In CI, the secret the workflow passes:
+# CLAUDE_CODE_OAUTH_TOKEN (Claude subscription) or ANTHROPIC_API_KEY
+# (Console); if both are set, Claude Code uses the API key. On your machine,
+# your `claude` configuration. --bare is not used on purpose: it ignores
+# subscription tokens.
 #
 # Optional environment:
 #   CLAUDE_MODEL      model alias (default: sonnet)
@@ -18,13 +21,21 @@
 #   CLAUDE_MAX_BYTES  largest input accepted (default: 400000)
 #
 # Exit codes: 0 answer printed, 1 Claude failed or gave no valid answer,
-# 2 bad usage or bad input. Anything but 0 must fail the gate.
+# 2 bad usage or bad input. Anything but 0 must fail the calling step.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
   echo "usage: bash ci/ask.sh <prompt.md> <schema.json> < data > answer.json" >&2
   exit 2
 fi
+
+# A secret that is not set reaches the step as an empty variable. Drop empty
+# credentials, so Claude Code only sees the one that exists.
+for credential in ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
+  if [ -z "${!credential:-}" ]; then
+    unset "$credential"
+  fi
+done
 
 max_bytes=${CLAUDE_MAX_BYTES:-400000}
 

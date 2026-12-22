@@ -7,7 +7,7 @@ A small, typed Python package used to practice continuous integration with [Clau
 The code is simple on purpose: the interest is in the pipeline around it.
 
 - **Deterministic checks** on every change: Ruff, mypy, pytest with coverage, pre-commit and Dependabot.
-- **Three Claude workflows**: an assistant you call with `@claude`, an automatic pull request review, and a gate that can block risky merges.
+- **Four Claude workflows**: an assistant you call with `@claude`, an automatic pull request review, a gate that can block risky merges, and a CI doctor that explains failed checks.
 
 ## Contents
 
@@ -42,6 +42,7 @@ The code is simple on purpose: the interest is in the pipeline around it.
 | [`claude.yml`](.github/workflows/claude.yml) | `@claude` in an issue, a pull request comment or a review | Claude answers, changes code, runs the checks, commits and opens a pull request |
 | [`claude-review.yml`](.github/workflows/claude-review.yml) | A pull request that changes code or configuration | Claude reviews the diff, comments on problem lines and keeps one summary comment |
 | [`claude-gate.yml`](.github/workflows/claude-gate.yml) | Every pull request | Claude rates the risk of the diff; a tested script passes or fails the check |
+| [`claude-ci-doctor.yml`](.github/workflows/claude-ci-doctor.yml) | `ci.yml` fails on a pull request | Claude reads the failed logs; a tested script comments the cause and the fix, and re-runs infrastructure failures once |
 
 Dependabot ([`dependabot.yml`](.github/dependabot.yml)) opens weekly pull requests for Python packages, GitHub Actions and pre-commit hooks.
 
@@ -52,8 +53,8 @@ Dependabot ([`dependabot.yml`](.github/dependabot.yml)) opens weekly pull reques
 | [uv](https://docs.astral.sh/uv/) | Installs Python 3.14, the dependencies and runs every tool | `winget install astral-sh.uv` (Windows) or `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | [Git](https://git-scm.com) | Version control | Already installed on most systems |
 | [GitHub CLI](https://cli.github.com) (`gh`) | Secrets, labels, variables, issues and runs from the terminal | `winget install GitHub.cli` or see the site |
-| [Claude Code](https://code.claude.com) (`claude`) | Creates the CI token; lets you test the gate locally | `npm install -g @anthropic-ai/claude-code` |
-| A Claude plan | The workflows authenticate with your subscription | Pro, Max, Ultra, Team or Enterprise |
+| [Claude Code](https://code.claude.com) (`claude`) | Creates the CI token; lets you test the gate and the CI doctor locally | `npm install -g @anthropic-ai/claude-code` |
+| A Claude plan | The workflows authenticate with your subscription (a Console API key also works, except for the gate) | Pro, Max, Ultra, Team or Enterprise |
 
 You don't need to install Python yourself: uv reads `.python-version` (3.14.7) and downloads it.
 
@@ -105,11 +106,11 @@ A change is done when `uv run pytest` and a second `uv run pre-commit run --all-
 .
 ├── src/labs_claude_ci_practice/   # the package (calculadora, estadisticas)
 ├── tests/                         # pytest tests, one test_<module>.py per module
-├── ci/                            # the Claude gate: ask.sh, verdict.py, prompt, schema
+├── ci/                            # Claude gate and CI doctor: ask.sh, verdict.py, doctor.py, prompts, schemas
 ├── docs/                          # guides for each part of the setup
 ├── .github/
 │   ├── dependabot.yml
-│   └── workflows/                 # ci, claude, claude-review, claude-gate
+│   └── workflows/                 # ci, claude, claude-review, claude-gate, claude-ci-doctor
 ├── CLAUDE.md                      # project rules, loaded by Claude on every run
 ├── pyproject.toml                 # package metadata and every tool setting
 ├── uv.lock                        # exact versions; commit it
@@ -155,7 +156,7 @@ gh secret set CLAUDE_CODE_OAUTH_TOKEN   # paste it when asked; it is never shown
 ```
 
 - The token lasts **one year**. Put a reminder in your calendar and repeat this step before it expires.
-- Store only this secret. `claude.yml` and `claude-review.yml` also accept `ANTHROPIC_API_KEY`, but when both exist the API key wins and the runs are billed to your Console account. `claude-gate.yml` only uses the subscription token.
+- Store only this secret. `claude.yml`, `claude-review.yml` and `claude-ci-doctor.yml` also accept `ANTHROPIC_API_KEY` (a Console key, billed per token) instead, but when both exist the API key wins and the runs are billed to your Console account. `claude-gate.yml` only uses the subscription token.
 - Never write the token in a file of the repository.
 
 ### 5. Create the labels
@@ -184,6 +185,8 @@ Change it to `block` only after you trust the gate (see [Everyday use](#everyday
 
 `claude-gate.yml` calls the Claude Code CLI directly, so it also runs on the pull request that adds it.
 
+`claude-ci-doctor.yml` runs on `workflow_run`, which GitHub reads only from the default branch: it does nothing until it is on `main`, and changes to it take effect only after they are merged.
+
 ### 8. Protect `main`
 
 In **Settings → Rules → Rulesets**, create a ruleset for `main`:
@@ -201,7 +204,7 @@ In **Settings → Code security**, also enable **Dependabot alerts** and **Depen
 gh secret list       # CLAUDE_CODE_OAUTH_TOKEN
 gh variable list     # GATE_MODE
 gh label list        # skip-claude-review and the Dependabot labels
-gh workflow list     # CI, Claude, Claude review, Claude gate
+gh workflow list     # CI, Claude, Claude review, Claude gate, Claude CI doctor
 ```
 
 ## Everyday use
@@ -214,7 +217,9 @@ issue with @claude ──► claude.yml implements it, runs the checks, opens a 
                                ▼
               ci.yml + claude-review.yml + claude-gate.yml run on the pull request
                                │
-            "@claude <fix>" ◄──┤ (review comments, failing checks)
+                               ├─ ci.yml fails ──► claude-ci-doctor.yml comments the cause and the fix
+                               │
+            "@claude <fix>" ◄──┤ (review comments, the doctor's diagnosis)
                                ▼
                    you merge when everything is green
 ```
@@ -250,6 +255,16 @@ Only people with write access to the repository can trigger `@claude`.
 
 Roll the gate out in stages: `report` for a couple of weeks while you note which findings were real, then `block`, then make `gate` a required check.
 
+### When CI fails
+
+A minute or two after `ci.yml` fails on a pull request, the CI doctor comments there with the failed step, the cause, the fix and the `uv` commands to check it locally. It keeps one comment per pull request and replaces it on each new failure.
+
+| The failure is | Do this |
+| --- | --- |
+| In the code (lint, format, types, tests, coverage) | Fix it, or comment `@claude fix the CI failure described above` |
+| A stale `uv.lock` | Run `uv lock` and commit `uv.lock` (Claude cannot run it in CI) |
+| Infrastructure (network, runner) | Nothing: the doctor re-runs the failed jobs once when it is sure |
+
 ### Investigate a run
 
 ```bash
@@ -266,11 +281,13 @@ With `CLAUDE_CODE_OAUTH_TOKEN`, Claude's work counts against your subscription's
 | `claude.yml` | Sonnet | 30 | USD 1.00 |
 | `claude-review.yml` | Sonnet | 30 | USD 1.00 |
 | `claude-gate.yml` | Sonnet | 4 | USD 0.50 |
+| `claude-ci-doctor.yml` | Sonnet | 4 | USD 0.50 |
 
 The budget cap is Claude Code's own cost estimate, a safety limit per run rather than a bill. Other savings built into the workflows:
 
 - The review skips drafts, documentation-only changes and diffs over 800 lines, and after the first run only reviews new commits.
 - The gate skips empty diffs and cancels the run for an older commit when you push.
+- The CI doctor runs only when CI fails on a pull request from this repository, skips failures that newer commits replaced, and sends compacted logs (a real test failure cost about USD 0.03).
 - Every comment starts a `claude.yml` run, but without `@claude` its job is skipped and uses no runner.
 
 GitHub Actions minutes are free in public repositories. Private repositories use the minutes included in your GitHub plan.
@@ -279,8 +296,9 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 
 - Every workflow starts with `permissions: {}` and each job asks only for what it needs.
 - Actions are pinned by commit SHA, except `anthropics/claude-code-action@v1`, which follows its `v1` tag. Claude Code in the gate is pinned to an exact version. Dependabot proposes the action updates.
-- Pull requests from forks and from Dependabot get no secrets, so the Claude jobs skip them. A skipped required check counts as passed: review those pull requests yourself.
-- In `claude.yml`, Claude may run only `uv run` checks and `gh pr create`, and it can never change files under `.github/` or `ci/`. The review cannot edit code. The gate's Claude has no tools at all.
+- Pull requests from forks and from Dependabot get no secrets in their own runs, so the review and the gate skip them. A skipped required check counts as passed: review those pull requests yourself.
+- In `claude.yml`, Claude may run only `uv run` checks and `gh pr create`, and it can never change files under `.github/` or `ci/`. The review cannot edit code. In the gate and the CI doctor, Claude has no tools at all.
+- The CI doctor runs on `workflow_run`, with secrets and write access, from `main`. It never checks out or runs pull request code: it reads the failed logs as data, escapes everything Claude writes, and skips forks.
 - Text in issues, comments and diffs can try to give Claude orders (prompt injection). The defense is the permissions above. Claude complements human review; it does not replace it.
 - On `pull_request` events, GitHub runs the workflow and `ci/` files **from the pull request**, so a pull request can change the gate that judges it. Claude cannot (see above), but anyone with write access can. Consider a `CODEOWNERS` file for `.github/` and `ci/`, with code-owner review required on `main`.
 
@@ -297,6 +315,7 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 | `Workflow initiated by non-human actor` | A bot triggered the run | Filter it in the job's `if:` or list it in `allowed_bots` |
 | `ci.yml` does not run on Claude's commits | `github_token: ${{ secrets.GITHUB_TOKEN }}` was passed to the action | Remove that line so the action uses the Claude app |
 | The gate fails with `GATE_MODE is '...'` | The variable has a value other than `report` or `block` | `gh variable set GATE_MODE --body report` |
+| The CI doctor never comments | The workflow is not on `main` yet, the pull request comes from a fork, or newer commits replaced the failure | See the [CI doctor guide](docs/claude-ci-doctor-guide.md#troubleshooting) |
 | A run fails mentioning a usage limit | Your subscription's limit was reached | Wait for the reset and use **Re-run jobs** |
 
 ## Documentation
@@ -309,5 +328,6 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 | [Claude assistant](docs/claude-assistant-guide.md) | How `@claude` turns a request into a pull request, and the paths it cannot change |
 | [Claude review](docs/claude-review-guide.md) | How the automatic review chooses what to review |
 | [Claude gate](docs/claude-gate-guide.md) | How the gate rates risk and decides |
+| [Claude CI doctor](docs/claude-ci-doctor-guide.md) | How a failed CI run gets explained, and when it is re-run |
 
 The hands-on lab guide (in Spanish) that this repository was built from was the previous version of this file. Read it with `git show 4985f56:README.md`.

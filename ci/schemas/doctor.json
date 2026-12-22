@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["failed_step", "category", "summary", "cause", "fix", "commands", "confidence"],
+  "properties": {
+    "failed_step": {
+      "type": "string",
+      "description": "Command of the CI step that failed, for example 'uv run pytest'."
+    },
+    "category": {
+      "type": "string",
+      "enum": ["lockfile", "lint", "format", "types", "tests", "coverage", "infrastructure", "unknown"]
+    },
+    "summary": {
+      "type": "string",
+      "description": "One sentence: what failed and why."
+    },
+    "cause": {
+      "type": "string",
+      "description": "The root cause, quoting the decisive log line, with file, line and message when the log has them."
+    },
+    "fix": {
+      "type": "string",
+      "description": "What to change, in at most three sentences."
+    },
+    "commands": {
+      "type": "array",
+      "description": "Up to three local commands to reproduce the failure or check the fix, each one starting with 'uv'.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "confidence": {
+      "type": "number",
+      "description": "From 0 to 1: how sure you are of the cause."
+    }
+  }
+}

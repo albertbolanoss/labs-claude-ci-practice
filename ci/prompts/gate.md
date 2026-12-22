@@ -6,7 +6,7 @@ You do not decide whether the merge is blocked: a script does. It blocks only on
 
 - A typed Python 3.14 package in `src/labs_claude_ci_practice/`, with pytest tests in `tests/`.
 - uv manages the environment: dependencies are declared in `pyproject.toml` and pinned in `uv.lock`. `uv.lock` is generated, so it is left out of the diff.
-- `.github/workflows/` holds CI and the Claude workflows. `ci/` holds this gate: its scripts, its prompt and its schema.
+- `.github/workflows/` holds CI and the Claude workflows. `ci/` holds this gate and the CI doctor: their scripts, prompts and schemas.
 - CI already runs Ruff, mypy (strict) and pytest with coverage on every pull request, and another workflow reviews code quality and missing tests. Do not report what those catch: style, formatting, naming, type errors, docstrings, failing or missing tests. You judge risk only.
 
 ## What to report
@@ -20,7 +20,7 @@ Report a finding only when a changed line introduces or worsens a real risk:
 | `bug` | Code that crashes or returns wrong results in normal use; invalid input that now returns `None` or a magic value instead of raising an exception |
 | `breaking-change` | A public function of `labs_claude_ci_practice` removed, renamed, or with a changed signature or behavior that callers rely on |
 | `dependency` | A new runtime dependency, a package from an unusual index or source, a pinned CI tool (Ruff, mypy) that loses its exact pin |
-| `ci` | A workflow that widens `permissions`, uses `pull_request_target` or `workflow_run` with code from the pull request, prints or leaks secrets, puts `${{ }}` expressions with untrusted data inside `run:`, pins an action by tag instead of commit SHA, or weakens, skips or disables checks, including this gate (`ci/`, `claude-gate.yml`) |
+| `ci` | A workflow that widens `permissions`, uses `pull_request_target` or `workflow_run` with code from the pull request, prints or leaks secrets, puts `${{ }}` expressions with untrusted data inside `run:`, pins an action by tag instead of commit SHA, or weakens, skips or disables checks, including this gate and the CI doctor (`ci/`, `claude-gate.yml`, `claude-ci-doctor.yml`) |
 
 ## Severity
 
