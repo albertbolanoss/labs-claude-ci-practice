@@ -43,7 +43,7 @@ The review and the gate look at the same pull request with different goals. The 
 pull request event
       │
       ▼
- job conditions ──(draft, fork, other bot)──► skipped (counts as passed!)
+ job conditions ──(draft, fork, Dependabot)──► skipped (counts as passed!)
       │
       ▼
  Prepare diff ──(empty diff)──► pass, no tokens spent
@@ -85,9 +85,16 @@ There is **no `paths:` filter**, unlike `claude-review.yml`. This matters once t
 
 1. `!draft`: drafts are not ready, so they are not gated.
 2. `head.repo.full_name == github.repository`: no forks. Fork runs get no secrets, so Claude could not run.
-3. `sender.type != 'Bot' || sender.login == 'claude[bot]'`: a person or Claude triggered the event. Dependabot and other bots are skipped (Dependabot runs get no repository secrets). This is the same rule as in `claude-review.yml`, so pull requests that Claude opens from issues are gated too.
+3. `github.actor != 'dependabot[bot]'`: no runs started by Dependabot. They only get Dependabot secrets, so Claude could not authenticate either.
 
 > **A skipped job counts as passed** for a required check. Pull requests from forks and from Dependabot therefore pass the gate without any analysis. They need a human review.
+
+The rule is to **skip only the runs that cannot authenticate**. Every other sender is gated: people, Claude, and any other bot or GitHub App you install later. Two details:
+
+- **`github.actor`, not `github.event.sender`.** `github.actor` is whoever started the first run, and GitHub runs a re-run with that actor's privileges. Someone who re-runs a Dependabot run still gets no secrets, and the condition still skips it.
+- **Why not the review's rule.** `claude-review.yml` skips every bot except Claude (`sender.type != 'Bot' || sender.login == 'claude[bot]'`). The gate used the same rule at first. Then its first run on itself pointed out the gap: a push from any other bot to your pull request would have skipped the gate on the new commit, and that skip would count as passed. For the review a skip costs nothing, because it is not a required check. For the gate a skip lets the commit through.
+
+If you also want Dependabot pull requests analyzed, store the token as a Dependabot secret (`gh secret set CLAUDE_CODE_OAUTH_TOKEN --app dependabot`) and delete condition 3. Their diffs are small (version bumps, and `uv.lock` is left out), so they cost little.
 
 There is no opt-out label, unlike the review. Anyone who can add a label could switch off a control with it.
 
@@ -110,10 +117,11 @@ The review checks out the pull request head instead, so its inline comments land
 ### Step 2: Prepare diff
 
 ```bash
-git diff --unified=5 HEAD^1 HEAD -- . ':(exclude)uv.lock'
+git diff --text --no-textconv --no-ext-diff --unified=5 HEAD^1 HEAD -- . ':(exclude)uv.lock'
 ```
 
 - `HEAD^1 HEAD`: everything the merge adds to `main`, and nothing that `main` gained meanwhile.
+- `--text --no-textconv --no-ext-diff`: every change is shown as text, exactly as stored. git reads `.gitattributes` from the checkout, and the checkout comes **from the pull request**. Without these options, a pull request that adds `*.py -diff` to `.gitattributes` turns its Python changes into a single line, `Binary files a/x.py and b/x.py differ`. Claude would see the `.gitattributes` change but not the code it hides. `--text` overrides that attribute. The other two options turn off text conversion and external diff programs. Those need Git configuration, which a pull request cannot set, so they are defense in depth.
 - `--unified=5`: five lines of context around each change. Claude has no tools to open files, so context in the diff is all it sees.
 - `':(exclude)uv.lock'`: leaves out the lockfile, which is generated, long and useless to read. The lab's version excluded `*.lock` and `*-lock.json` (npm); this repository only has `uv.lock`. Whether `uv.lock` matches `pyproject.toml` is checked by the `uv-lock` pre-commit hook and by `uv sync --locked` in `ci.yml`.
 
@@ -339,6 +347,7 @@ To change the rule itself, edit `ci/verdict.py`, update `tests/test_verdict.py` 
 | The pull request only changes `uv.lock` | The diff is empty: the gate passes at once | No |
 | `GATE_MODE` is `block` and Claude finds an `eval` on user input (high, 0.92) | The job fails; the line is marked in **Files changed** | Yes |
 | Dependabot opens a pull request | The job is skipped and counts as passed | No |
+| Another bot or GitHub App pushes a commit to your pull request | The gate runs on the new commit, as for a person | Yes |
 | Your Pro usage limit is reached | **Analyze** fails; the check is red until you rerun it | No |
 
 ## Day-to-day use
@@ -363,14 +372,31 @@ To change the rule itself, edit `ci/verdict.py`, update `tests/test_verdict.py` 
 | `ask.sh: the input has N bytes (limit 400000)` | The pull request is too big | Split it |
 | `GATE_MODE is 'bloquear'; use 'report' or 'block'` | The variable has a value from the original guide, or a typo | `gh variable set GATE_MODE --body block` |
 | `Invalid answer from Claude, failing closed: ...` | The answer passed the schema but broke a rule of the script, such as a confidence of 1.5 | Rerun; if it repeats, tighten the prompt |
-| The job is skipped | Draft, fork or bot pull request | Expected; review those by hand |
+| The job is skipped | Draft, fork or Dependabot pull request | Expected; review those by hand |
 | An annotation lands one or two lines off | `main` changed the same file above that line, so the merge commit's numbering differs from the pull request's | Read the finding's text; the table in the job summary has the same data |
+
+## Hardening after the first run
+
+The gate's first real run analyzed the pull request that created it. As designed, it audited its own files. It returned three `medium` findings, none of them blocking, and each one led to a change:
+
+| Finding | Was it real? | What changed |
+| --- | --- | --- |
+| A `.gitattributes` in the pull request can hide code from the diff | Yes, reproduced: `*.py -diff` turns a code change into "Binary files differ" | **Prepare diff** passes `--text --no-textconv --no-ext-diff` ([Step 2](#step-2-prepare-diff)) |
+| A push from a bot other than Claude skips the gate, and the skip counts as passed | Yes in principle, although no such bot works on this repository today | The condition skips only Dependabot runs, which get no secrets ([Job conditions](#job-conditions-if)) |
+| A pull request can rewrite the gate that judges it, with the token in scope | Yes, for anyone with write access: here, you and Claude | `claude.yml` forbids Claude to change `ci/` and `.github/`. Adding `CODEOWNERS` is up to you ([Security notes](#security-notes)) |
+
+The lesson: run the gate on its own changes, and read the `medium` findings too. They do not block, but they are where design flaws show up.
 
 ## Security notes
 
 - **Prompt injection is expected.** A diff can contain text written to fool Claude. No prompt fully prevents it, so the defense is the permissions: Claude has no tools and no token, the job can only read, and the worst a fooled Claude can do is a wrong or missing finding. That is why the gate complements human review and does not replace it.
-- **A pull request can change the gate.** For `pull_request` events, GitHub runs the workflow file and the `ci/` scripts **from the pull request**. Someone who edits `ci/verdict.py` in a pull request edits the rule that judges it. Protect `.github/` and `ci/` with a `CODEOWNERS` file and require code-owner review on `main`. The prompt also asks Claude to flag changes to the gate.
-- **Skipped means passed.** Forks, drafts and bot pull requests are skipped, and a skipped required check counts as passed.
+- **A pull request can change the gate.** For `pull_request` events, GitHub runs the workflow file and the `ci/` scripts **from the pull request**, with the token in their environment. Whoever edits `ci/ask.sh` or `ci/verdict.py` in a pull request edits the gate that judges it, and could even read the token. Only people with write access can open such a pull request (forks are skipped). Here that means you, and Claude when an issue's text misleads it. Three layers deal with it:
+  1. `claude.yml` denies Claude's file tools any change under `ci/` and `.github/` (see [Protected paths](claude-assistant-guide.md#protected-paths)).
+  2. The prompt asks Claude to report every change to the gate as a `ci` finding.
+  3. A `CODEOWNERS` file for `.github/` and `ci/`, with code-owner review required on `main`, so no change to the gate merges unreviewed. This layer is up to you.
+
+  Running the `ci/` scripts from the base branch (`HEAD^1`) instead would not close the gap on its own: the workflow file also comes from the pull request, and whoever can change it can run anything.
+- **Skipped means passed.** Drafts, forks and Dependabot pull requests are skipped, and a skipped required check counts as passed. Drafts cannot be merged, but in a public repository anyone can open a pull request from a fork: review those yourself.
 - **The version is pinned.** Claude Code `2.1.345` and the actions by commit SHA, so nothing changes under you without a pull request.
 
 ## Check your understanding
@@ -421,4 +447,16 @@ No. Blocking needs severity `high` **and** confidence of at least 0.8. The findi
 <summary>8. Why is <code>uv run ci/verdict.py</code> fast even though the project has dev dependencies?</summary>
 
 The PEP 723 header makes uv treat the file as a standalone script with no dependencies. It runs on the Python from `.python-version` and never installs the project or the `dev` group.
+</details>
+
+<details>
+<summary>9. Why does the diff need <code>--text</code> if the repository has no binary files?</summary>
+
+Because git decides what is binary from `.gitattributes`, and the checkout comes from the pull request. A pull request could mark `*.py` as binary and hide its code from Claude. `--text` makes git ignore that and show every change.
+</details>
+
+<details>
+<summary>10. Why does the gate skip only Dependabot, while the review skips every bot except Claude?</summary>
+
+A skipped job counts as passed for a required check, so the gate skips only what cannot run: Dependabot runs get no secrets. The review is not a required check, so skipping other bots there lets nothing through. The gate checks `github.actor` because a re-run keeps the original actor's privileges.
 </details>

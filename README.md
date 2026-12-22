@@ -278,11 +278,11 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 ## Security
 
 - Every workflow starts with `permissions: {}` and each job asks only for what it needs.
-- Actions are pinned by commit SHA, and Claude Code by exact version. Dependabot proposes the action updates.
+- Actions are pinned by commit SHA, except `anthropics/claude-code-action@v1`, which follows its `v1` tag. Claude Code in the gate is pinned to an exact version. Dependabot proposes the action updates.
 - Pull requests from forks and from Dependabot get no secrets, so the Claude jobs skip them. A skipped required check counts as passed: review those pull requests yourself.
-- In `claude.yml`, Claude may run only `uv run` checks and `gh pr create`. The review cannot edit code. The gate's Claude has no tools at all.
+- In `claude.yml`, Claude may run only `uv run` checks and `gh pr create`, and it can never change files under `.github/` or `ci/`. The review cannot edit code. The gate's Claude has no tools at all.
 - Text in issues, comments and diffs can try to give Claude orders (prompt injection). The defense is the permissions above. Claude complements human review; it does not replace it.
-- On `pull_request` events, GitHub runs the workflow and `ci/` files **from the pull request**, so a pull request can change the gate that judges it. Consider a `CODEOWNERS` file for `.github/` and `ci/`, with code-owner review required on `main`.
+- On `pull_request` events, GitHub runs the workflow and `ci/` files **from the pull request**, so a pull request can change the gate that judges it. Claude cannot (see above), but anyone with write access can. Consider a `CODEOWNERS` file for `.github/` and `ci/`, with code-owner review required on `main`.
 
 ## Troubleshooting
 
@@ -290,6 +290,7 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 | --- | --- | --- |
 | `git push` is rejected for files under `.github/workflows` | Your `gh` token lacks the `workflow` scope | `gh auth refresh -s workflow`, then push again |
 | `@claude` gets no answer | The app is not installed, you lack write access, or the mention is misspelled | Check those three things in that order |
+| Claude says it cannot change a file under `.github/` or `ci/` | Those paths are protected in `claude.yml` | Make that change yourself |
 | A Claude job is green but did nothing; the log mentions workflow validation | The workflow file is not on `main`, or the pull request changes it | Merge the workflow first, then try another pull request |
 | `Not logged in` or an authentication error | The secret is missing or the token expired | `claude setup-token`, then `gh secret set CLAUDE_CODE_OAUTH_TOKEN` |
 | `Could not fetch an OIDC token` | The job lacks `id-token: write` | Add it to the job's `permissions` |
@@ -305,6 +306,7 @@ GitHub Actions minutes are free in public repositories. Private repositories use
 | [Project setup](docs/project-setup.md) | `pyproject.toml`, Ruff, mypy, pytest, uv vs pip |
 | [pre-commit](docs/pre-commit-guide.md) | The hooks that run on `git commit` |
 | [Dependabot](docs/dependabot-guide.md) | Automatic update pull requests |
+| [Claude assistant](docs/claude-assistant-guide.md) | How `@claude` turns a request into a pull request, and the paths it cannot change |
 | [Claude review](docs/claude-review-guide.md) | How the automatic review chooses what to review |
 | [Claude gate](docs/claude-gate-guide.md) | How the gate rates risk and decides |
 
