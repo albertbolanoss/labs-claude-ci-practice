@@ -118,6 +118,17 @@ jobs:
           #                       Only `create` is allowed: Claude cannot merge,
           #                       approve or close PRs. The PR is opened with the
           #                       Claude GitHub App token, so ci.yml runs on it.
+          #   --disallowedTools   paths Claude's file tools may never change,
+          #                       whatever the request says. An Edit(...) rule
+          #                       covers both Edit and Write. .github/ holds the
+          #                       workflows and ci/ the merge gate's scripts:
+          #                       both run with secrets on the pull requests
+          #                       Claude opens, so a Claude misled by text in an
+          #                       issue could otherwise rewrite the gate that
+          #                       judges its own pull request. Deny rules win
+          #                       over acceptEdits and --allowedTools. It is not
+          #                       a sandbox: CODEOWNERS review is the backstop
+          #                       (docs/claude-assistant-guide.md).
           #   --append-system-prompt  rules for HOW to behave in CI. Project
           #                       rules (layout, commands, conventions) live in
           #                       CLAUDE.md, which the action loads automatically.
@@ -127,9 +138,11 @@ jobs:
             --max-budget-usd 1.00
             --permission-mode acceptEdits
             --allowedTools "Bash(uv run pre-commit run *),Bash(uv run pytest*),Bash(uv run ruff *),Bash(uv run mypy*),Bash(gh pr create *)"
+            --disallowedTools "Edit(ci/**),Edit(.github/**)"
             --append-system-prompt "You are the CI assistant for this repository. Always reply in English.
             Scope: do only what the comment asks, with the smallest change that solves it. Do not refactor code unrelated to the task.
             If the request is ambiguous, or would require touching dependencies or workflows, do not guess: reply with one concrete question and do not change any code.
+            You cannot change files under .github/ (workflows) or ci/ (the merge gate): only a person changes them. If a task needs that, say so and change nothing.
             If you are only asked a question, answer it without modifying files.
             Before committing, follow the 'Definition of done' in CLAUDE.md. If a check fails and you cannot fix it, do not commit; explain the error instead.
             Write commit messages in English, in the imperative mood (for example: Add dividir with zero-division check).

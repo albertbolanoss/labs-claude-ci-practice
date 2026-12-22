@@ -44,16 +44,19 @@ env:
 
 jobs:
   gate:
-    # Skip drafts, PRs from forks (secrets are not available there) and events
-    # sent by bots other than Claude, such as Dependabot, whose runs get no
-    # secrets either. Same rule as claude-review.yml: pull requests that
-    # Claude opens through claude.yml are gated like any other.
-    # A job skipped by `if:` counts as passed for a required check, so these
-    # pull requests need a human review.
+    # Skip only the runs that cannot authenticate: drafts aside, PRs from forks
+    # and runs started by Dependabot get no repository secrets. `github.actor`
+    # is the right field: a re-run keeps the original actor's privileges.
+    # Every other sender is gated, Claude and other bots included, because a
+    # job skipped by `if:` counts as passed for a required check.
+    # claude-review.yml skips every bot except Claude instead: a review is not
+    # a required check, so a skip there lets nothing through.
+    # Fork and Dependabot pull requests still pass without analysis: review
+    # them yourself.
     if: >-
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.sender.type != 'Bot' || github.event.sender.login == 'claude[bot]')
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -72,11 +75,15 @@ jobs:
       # (for example, a PR that only touches uv.lock) has nothing to analyze,
       # so the gate passes without spending tokens. Oversized diffs make
       # ci/ask.sh fail later: split the PR.
+      # --text, --no-textconv and --no-ext-diff show every change as text.
+      # git reads .gitattributes from the checkout, which comes from the PR:
+      # a line such as `*.py -diff` would otherwise turn a code change into
+      # "Binary files differ" and hide it from Claude.
       - name: Prepare diff
         id: diff
         run: |
           set -euo pipefail
-          git diff --unified=5 HEAD^1 HEAD -- . ':(exclude)uv.lock' > "$RUNNER_TEMP/pr.diff"
+          git diff --text --no-textconv --no-ext-diff --unified=5 HEAD^1 HEAD -- . ':(exclude)uv.lock' > "$RUNNER_TEMP/pr.diff"
           if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "::notice title=Claude gate skipped::The pull request has no changes to analyze (uv.lock is left out)."
@@ -84,7 +91,7 @@ jobs:
             exit 0
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
-          git diff --stat HEAD^1 HEAD -- . ':(exclude)uv.lock' | tail -n 1
+          git diff --text --stat HEAD^1 HEAD -- . ':(exclude)uv.lock' | tail -n 1
 
       # Claude Code is distributed through npm (Node is preinstalled on the
       # runner); uv cannot install it. The exact version is pinned so an update
